@@ -1,35 +1,20 @@
 #!/usr/bin/env python3
-"""Undervisited Radar: rank the next Roblox breakout.
+"""Undervisited Radar — rank small Roblox games by projected breakout.
 
-Reads every snapshot ``<id>.in`` in the input directory (env
-``MAKEFUN_INPUT_DIR`` or ``/input``) and writes ``<id>.out`` with
-``{"ranked": [...]}`` to the output directory (env
-``MAKEFUN_OUTPUT_DIR`` or ``/output``).
+For every snapshot file ``<id>.in`` found in the input directory this
+program looks at the games inside it, keeps only the genuinely
+under-visited ones (fewer than 25,000 lifetime visits), projects how
+many visits each of them is likely to gain over the next 30 days, and
+writes the ids of the strongest candidates to ``<id>.out`` as JSON of
+the form ``{"ranked": [...]}``.
 
-Calibrated forecaster (pure stdlib, deterministic):
+Design notes:
 
-* A game is eligible when ``visits < 25000``.
-* Fading-spike rule: with at least 8 days of history, if the last
-  three days are strictly decreasing and each is above 2.5x the
-  median of the positive days before them, the projected gain is
-  simply that pre-spike median times 30.
-* Otherwise the daily series is winsorized at 3.0x the median of
-  its positive days. The current level blends a 1-2-3 weighted
-  mean of the last 3 winsorized days (65%) with the mean of the
-  last 7 winsorized days (35%). Growth is the exponentiated slope
-  of a log-linear regression over the positive winsorized days
-  (default 1.05 when fewer than 4 positive days), clamped to
-  [0.92, 1.15]. The next 30 days are summed with the growth
-  factor decaying toward 1.0 by 0.97 per day.
-* Young-age discount: games with at most 5 positive days keep
-  only 40% of their projected gain; otherwise games released at
-  most 10 days ago keep 70%.
-* A game is a candidate when ``visits + gains >= 105000``.
-  Candidates are ordered by total descending, ties by id
-  ascending, and at most 10 ids are emitted.
-
-Snapshots with fewer than 14 daily values (even as few as 7)
-are handled without special cases beyond the rules above.
+* Standard library only, fully deterministic: the same snapshot always
+  produces the same shortlist.
+* A snapshot that cannot be read or parsed never aborts the run — it
+  simply yields an empty ranking for that file.
+* The process always exits with status 0.
 """
 
 import json
@@ -37,152 +22,200 @@ import math
 import os
 import sys
 
-ELIGIBLE_MAX_VISITS = 25000
-BREAKOUT_TOTAL = 105000
-HORIZON_DAYS = 30
-MAX_PICKS = 10
+# --- Tunables fixed by the competition spec -------------------------------
 
-G_MIN = 0.92
-G_MAX = 1.15
-G_DEFAULT = 1.05
-G_DECAY = 0.97
+VISIT_CEILING = 25000        # only games below this many visits qualify
+TARGET_TOTAL = 105000        # visits + projected gains must reach this
+MAX_RANKED = 10              # the shortlist never holds more ids than this
+PROJECTION_DAYS = 30         # gains are projected this many days ahead
+
+INPUT_DIR = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
+OUTPUT_DIR = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
 
 
-def clamp(x, lo, hi):
-    return lo if x < lo else hi if x > hi else x
-
+# --- Small numeric helpers -------------------------------------------------
 
 def median(values):
-    s = sorted(values)
-    n = len(s)
-    if n == 0:
-        return 0.0
+    """Median of a non-empty sequence of numbers.
+
+    The middle value of the sorted sequence; when the count is even,
+    the mean of the two middle values.
+    """
+    ordered = sorted(values)
+    n = len(ordered)
     mid = n // 2
-    if n % 2:
-        return float(s[mid])
-    return 0.5 * (s[mid - 1] + s[mid])
+    if n % 2 == 1:
+        return ordered[mid]
+    return (ordered[mid - 1] + ordered[mid]) / 2.0
 
 
-def young_age_cut(gains, positive_count, game):
-    """Apply the young-age discount to a projected gain."""
-    if positive_count <= 5:
+def _young_discount(gains, positive_days, days_since_release):
+    """Step 5 of the projection: shrink gains for very young games.
+
+    A game with at most five positive days has barely any track record,
+    so its projection is cut to 40%. Otherwise, a game released ten or
+    fewer days ago still gets a milder 30% cut. The two discounts never
+    stack — the first matching rule wins.
+    """
+    if positive_days <= 5:
         return gains * 0.4
-    days_since_release = game.get("days_since_release")
-    if days_since_release is not None and float(days_since_release) <= 10:
+    if days_since_release is not None and days_since_release <= 10:
         return gains * 0.7
     return gains
 
 
-def project_gains(game, dv):
-    """Projected visits over the next 30 days for one game.
+def _log_linear_growth(capped):
+    """Daily growth factor from a log-linear fit over the positive days.
 
-    Returns None when the game has no positive day (it is skipped).
+    Points are (day index, log(value)) for every positive entry of the
+    capped series. With at least four points the factor is exp(slope)
+    of the least-squares line; with fewer points a neutral 1.05 is
+    assumed. The factor is clamped to [0.92, 1.15] either way.
     """
-    n = len(dv)
-    pos = [float(v) for v in dv if v > 0]
-    if not pos:
-        return None
+    points = [(i, math.log(v)) for i, v in enumerate(capped) if v > 0]
+    if len(points) < 4:
+        return 1.05
+    n = len(points)
+    mean_x = sum(p[0] for p in points) / n
+    mean_y = sum(p[1] for p in points) / n
+    sxx = sum((p[0] - mean_x) ** 2 for p in points)
+    if sxx == 0:
+        return 1.05
+    sxy = sum((p[0] - mean_x) * (p[1] - mean_y) for p in points)
+    growth = math.exp(sxy / sxx)
+    return max(0.92, min(1.15, growth))
 
-    # Fading-spike rule.
-    if n >= 8:
-        pre = [float(v) for v in dv[:-3] if v > 0]
+
+def gains(game, dv):
+    """Project the visits a game will gain over the next 30 days.
+
+    ``dv`` is the game's daily-visits series. Returns ``None`` when the
+    series has no positive day at all, because then there is no signal
+    to project from.
+    """
+    positive = [v for v in dv if v > 0]
+    if not positive:
+        return None
+    days_since_release = game.get("days_since_release")
+
+    # Step 1 — fading spike: the last three days collapse from a level
+    # far above the earlier median, so the spike is already over. The
+    # honest projection is the earlier median, repeated for 30 days.
+    if len(dv) >= 8:
+        pre = [v for v in dv[:-3] if v > 0]
         if pre:
             pmed = median(pre)
-            t = [float(v) for v in dv[-3:]]
-            if t[0] > t[1] > t[2] and all(v > 2.5 * pmed for v in t):
-                gains = pmed * 30.0
-                return young_age_cut(gains, len(pos), game)
+            tail = dv[-3:]
+            strictly_falling = tail[0] > tail[1] > tail[2]
+            if strictly_falling and all(v > 2.5 * pmed for v in tail):
+                raw = pmed * PROJECTION_DAYS
+                return _young_discount(raw, len(positive),
+                                       days_since_release)
 
-    # Winsorize at 3x the median of the positive days.
-    med = median(pos)
+    # Step 2 — winsorize: cap every day at three times the median of
+    # the positive days, so one freak day cannot dominate the estimate.
+    med = median(positive)
     if med <= 0:
         return None
     cap = 3.0 * med
-    cd = [min(float(v), cap) for v in dv]
+    capped = [min(v, cap) for v in dv]
 
-    # Level: 65% weighted (1,2,3) mean of the last 3 days,
-    # 35% mean of the last 7 days (all days when n < 7).
-    last3 = cd[-3:]
-    weights = [1.0, 2.0, 3.0][-len(last3):]
-    wmean3 = sum(w * v for w, v in zip(weights, last3)) / sum(weights)
-    last7 = cd[-7:]
+    # Step 3 — level: blend a recency-weighted mean of the last three
+    # days (weights 1, 2, 3, right-aligned when fewer days exist) with
+    # the plain mean of the last seven days.
+    k = min(3, len(capped))
+    weights = list(range(4 - k, 4))
+    wmean3 = (sum(w * v for w, v in zip(weights, capped[-k:]))
+              / sum(weights))
+    last7 = capped[-7:]
     mean7 = sum(last7) / len(last7)
     level = 0.65 * wmean3 + 0.35 * mean7
 
-    # Growth: log-linear regression over positive winsorized days,
-    # x = day index, y = log(value).
-    points = [(i, math.log(v)) for i, v in enumerate(cd) if v > 0]
-    if len(points) >= 4:
-        m = len(points)
-        mean_x = sum(p[0] for p in points) / m
-        mean_y = sum(p[1] for p in points) / m
-        num = sum((x - mean_x) * (y - mean_y) for x, y in points)
-        den = sum((x - mean_x) ** 2 for x, _ in points)
-        slope = num / den if den > 0 else 0.0
-        gr = math.exp(slope)
-    else:
-        gr = G_DEFAULT
-    gr = clamp(gr, G_MIN, G_MAX)
-
-    # Sum 30 days, decaying the growth factor toward 1.0.
-    gains = 0.0
+    # Step 4 — accumulate 30 days of growth, letting the growth factor
+    # itself decay toward 1.0 by 3% per day so trends fade gently.
+    growth = _log_linear_growth(capped)
+    total = 0.0
     lv = level
-    gd = gr
-    for _ in range(HORIZON_DAYS):
-        gains += lv
+    gd = growth
+    for _ in range(PROJECTION_DAYS):
+        total += lv
         lv *= gd
-        gd = 1.0 + (gd - 1.0) * G_DECAY
+        gd = 1.0 + (gd - 1.0) * 0.97
 
-    return young_age_cut(gains, len(pos), game)
+    # Step 5 — discount the projection for very young games.
+    return _young_discount(total, len(positive), days_since_release)
 
 
-def rank_snapshot(games):
+def rank_games(snapshot):
+    """Return the shortlist of game ids for one parsed snapshot.
+
+    Only games under the visit ceiling are eligible. A game becomes a
+    candidate when its current visits plus its projected gains reach
+    the target total. Candidates are ordered by that total, highest
+    first; ties go to the smaller id. At most MAX_RANKED ids survive.
+    """
+    if not isinstance(snapshot, dict):
+        return []
+    games = snapshot.get("games")
+    if not isinstance(games, list):
+        return []
     scored = []
     for game in games:
-        visits = int(game.get("visits", 0))
-        if visits >= ELIGIBLE_MAX_VISITS:
+        if not isinstance(game, dict):
             continue
-        dv = game.get("daily_visits") or []
-        gains = project_gains(game, dv)
-        if gains is None:
+        visits = game.get("visits")
+        dv = game.get("daily_visits")
+        if visits is None or not isinstance(dv, list):
             continue
-        total = visits + gains
-        if total >= BREAKOUT_TOTAL:
-            scored.append((total, game["id"]))
-    # Deterministic order: total desc, then id asc.
+        if visits >= VISIT_CEILING:
+            continue
+        projected = gains(game, dv)
+        if projected is None:
+            continue
+        total = visits + projected
+        if total >= TARGET_TOTAL:
+            scored.append((total, game.get("id")))
     scored.sort(key=lambda item: (-item[0], item[1]))
-    return [gid for _total, gid in scored[:MAX_PICKS]]
+    return [game_id for _, game_id in scored[:MAX_RANKED]]
 
 
-def solve_snapshot(data):
-    games = data.get("games", []) if isinstance(data, dict) else []
-    return rank_snapshot(games)
+def process_file(in_path, out_path):
+    """Rank one snapshot file and write its ``.out`` counterpart.
+
+    Any read or parse failure produces an empty ranking instead of an
+    error, so a single bad snapshot cannot spoil the whole batch.
+    """
+    ranked = []
+    try:
+        with open(in_path, "r", encoding="utf-8") as fh:
+            snapshot = json.load(fh)
+        ranked = rank_games(snapshot)
+    except Exception:
+        ranked = []
+    try:
+        with open(out_path, "w", encoding="utf-8") as fh:
+            json.dump({"ranked": ranked}, fh)
+            fh.write("\n")
+    except Exception:
+        pass
 
 
 def main():
-    in_dir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
-    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
+    """Process every ``<id>.in`` in the input dir; always exit 0."""
     try:
-        names = sorted(os.listdir(in_dir))
-    except OSError:
+        os.makedirs(OUTPUT_DIR, exist_ok=True)
+    except Exception:
+        pass
+    try:
+        names = sorted(os.listdir(INPUT_DIR))
+    except Exception:
         return 0
-    os.makedirs(out_dir, exist_ok=True)
     for name in names:
         if not name.endswith(".in"):
             continue
-        in_path = os.path.join(in_dir, name)
-        if not os.path.isfile(in_path):
-            continue
-        try:
-            with open(in_path, "r", encoding="utf-8") as fh:
-                data = json.load(fh)
-            ranked = solve_snapshot(data)
-        except Exception:
-            ranked = []
-        out_path = os.path.join(out_dir, name[:-3] + ".out")
-        payload = json.dumps({"ranked": ranked}, separators=(",", ":"))
-        with open(out_path, "w", encoding="utf-8") as fh:
-            fh.write(payload + "\n")
+        stem = name[:-len(".in")]
+        process_file(os.path.join(INPUT_DIR, name),
+                     os.path.join(OUTPUT_DIR, stem + ".out"))
     return 0
 
 
